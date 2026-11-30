@@ -1,105 +1,112 @@
-# =============================================================================
-# 02_cross_correlation.R
-#
-# Cross-correlation function (CCF) between the monthly poultry and
-# environmental OR series, lags -5 to +5 months.
-#
-# Manuscript: High Prevalence of Avian Influenza Virus in Slaughter-Bound
-#             Poultry at Centralized Slaughterhouses, China, 2024-2025
-#
-# Environment: R 4.3.1 or later; package: dplyr
-# Input:  or_results.csv produced by 01_monthly_odds_ratios.R
-# Output: ccf_results.csv
-# =============================================================================
+# ==============================================================================
+# General-Purpose Sequential Odds Ratios (ORs) and Cross-Correlation Analysis
+# ==============================================================================
 
 library(dplyr)
 
-# ---------------------------------------------------------------------------
-# 1. Input: 12 monthly OR values, January to December 2025
-# ---------------------------------------------------------------------------
+# ------------------------------------------------------------------------------
+# 1. Input Data Template
+# Replace this section with your own dataset, e.g.:
+#   series_x <- read.csv("series_x.csv")
+#   series_y <- read.csv("series_y.csv")
+# Each data frame must contain columns:
+#   - time_point: ordered character/factor labels (e.g., "T1", "T2", ..., "T12")
+#   - pos: integer count of positive detections
+#   - neg: integer count of negative detections
+# ------------------------------------------------------------------------------
+series_x <- data.frame(
+  time_point = paste0("T", 1:12),
+  pos        = rep(NA_integer_, 12),
+  neg        = rep(NA_integer_, 12),
+  stringsAsFactors = FALSE
+)
 
-if (!file.exists("or_results.csv")) {
-  stop("or_results.csv not found. Run 01_monthly_odds_ratios.R first.")
+series_y <- data.frame(
+  time_point = paste0("T", 1:12),
+  pos        = rep(NA_integer_, 12),
+  neg        = rep(NA_integer_, 12),
+  stringsAsFactors = FALSE
+)
+
+# ------------------------------------------------------------------------------
+# 2. Sequential ORs + 2x2 Pearson Chi-square P-values
+# ------------------------------------------------------------------------------
+calc_or_chi2 <- function(df, ref_point = df$time_point[1], round_digits = 1) {
+  ordered_levels <- unique(as.character(df$time_point))
+  df <- df %>%
+    mutate(time_point = factor(time_point, levels = ordered_levels)) %>%
+    arrange(time_point)
+  
+  ref_row <- df %>% filter(as.character(time_point) == as.character(ref_point))
+  if (nrow(ref_row) == 0) {
+    stop(paste0("Reference time point '", ref_point, "' not found in data."))
+  }
+  a0 <- ref_row$pos[1]
+  b0 <- ref_row$neg[1]
+  
+  p_chi2 <- sapply(seq_len(nrow(df)), function(i) {
+    if (as.character(df$time_point[i]) == as.character(ref_point)) return(NA_real_)
+    mat <- matrix(c(df$pos[i], df$neg[i], a0, b0), nrow = 2, byrow = TRUE)
+    suppressWarnings(chisq.test(mat, correct = FALSE)$p.value)
+  })
+  
+  fmt_rate <- paste0("%.", round_digits, "f")
+  
+  df %>%
+    mutate(
+      total = pos + neg,
+      pos_rate_pct = sprintf(fmt_rate, (pos / total) * 100 + 1e-12),
+      or = (pos / neg) / (a0 / b0),
+      se_log_or = sqrt(1 / pos + 1 / neg + 1 / a0 + 1 / b0),
+      ci_lower = exp(log(or) - 1.96 * se_log_or),
+      ci_upper = exp(log(or) + 1.96 * se_log_or),
+      p_val = p_chi2,
+      or_95ci = ifelse(
+        as.character(time_point) == as.character(ref_point),
+        "Reference",
+        sprintf("%.2f (%.2f to %.2f)", or, ci_lower, ci_upper)
+      ),
+      p_fmt = ifelse(
+        as.character(time_point) == as.character(ref_point),
+        "-",
+        ifelse(p_val < 0.001, "<0.001", sprintf("%.3f", p_val))
+      )
+    )
 }
 
-or_results <- read.csv("or_results.csv", stringsAsFactors = FALSE)
-poultry_or <- or_results$poultry_or
-environ_or <- or_results$environ_or
-
-stopifnot(length(poultry_or) == 12, length(environ_or) == 12)
-
-# ---------------------------------------------------------------------------
-# 2. CCF
-# ---------------------------------------------------------------------------
-# Positive lags (k > 0): poultry OR leads environmental OR.
-# Negative lags (k < 0): environmental OR leads poultry OR.
-# Lags examined: -5 to +5 months, limited by the 12-point series.
-
-x <- ts(poultry_or, frequency = 1)
-y <- ts(environ_or, frequency = 1)
-
-ccf_res <- ccf(x, y, lag.max = 5, plot = FALSE)
-
-# ---------------------------------------------------------------------------
-# 3. Tabulate coefficients
-# ---------------------------------------------------------------------------
-
-n <- length(poultry_or)  # 12 months
-
-ccf_table <- data.frame(
-  lag = as.numeric(ccf_res$lag),
-  r   = as.numeric(ccf_res$acf)
-) %>%
-  mutate(
-    t_stat  = r * sqrt((n - 2) / pmax(1 - r^2, .Machine$double.eps)),
-    p_value = 2 * pt(-abs(t_stat), df = n - 2)
-  )
-
-print(ccf_table)
-
-# ---------------------------------------------------------------------------
-# 4. IMPORTANT interpretation note
-# ---------------------------------------------------------------------------
-# The t-test P values above treat the 12 monthly values as independent
-# observations. Monthly ORs are serially correlated and the lags overlap,
-# so these P values are DESCRIPTIVE ONLY and are not used for inference in
-# the manuscript. The CCF coefficients are reported as exploratory.
-#
-# If interval estimates are required, use bootstrap resampling, for example:
-#
-# set.seed(20250101)
-# B <- 2000
-# boot_r <- matrix(NA_real_, nrow = B, ncol = length(ccf_res$lag))
-# for (b in seq_len(B)) {
-#   idx <- sample(seq_len(n), n, replace = TRUE)
-#   xb  <- ts(poultry_or[idx], frequency = 1)
-#   yb  <- ts(environ_or[idx], frequency = 1)
-#   cb  <- ccf(xb, yb, lag.max = 5, plot = FALSE)
-#   boot_r[b, ] <- as.numeric(cb$acf)
-# }
-# ci_boot <- apply(boot_r, 2, quantile, probs = c(0.025, 0.975), na.rm = TRUE)
-# ccf_table$ci_lower_boot <- ci_boot[1, ]
-# ccf_table$ci_upper_boot <- ci_boot[2, ]
-# print(ccf_table)
-
-# ---------------------------------------------------------------------------
-# 5. Optional: Fisher z interval (approximate, exploratory only)
-# ---------------------------------------------------------------------------
-# With n = 12 the Fisher z interval is approximate and should be labeled as
-# such in the manuscript. r is bounded to +/-0.999 to avoid atanh(+/-1).
-
-ccf_table <- ccf_table %>%
-  mutate(
-    r_bounded  = pmin(pmax(r, -0.999), 0.999),
-    z_fisher   = atanh(r_bounded),
-    se_fisher  = 1 / sqrt(n - 3),
-    ci_lower_z = tanh(z_fisher - 1.96 * se_fisher),
-    ci_upper_z = tanh(z_fisher + 1.96 * se_fisher)
+# ------------------------------------------------------------------------------
+# 3. Cross-Correlation Analysis (CCF) with Fisher z 95% CI & t-test
+# Positive lags indicate series_x OR leading series_y OR
+# ------------------------------------------------------------------------------
+calc_ccf_general <- function(or_vec_x, or_vec_y, max_lag = 5, use_tiered_df = TRUE) {
+  ccf_res <- ccf(or_vec_x, or_vec_y, lag.max = max_lag, plot = FALSE)
+  n <- length(or_vec_x)
+  
+  data.frame(
+    lag = -as.numeric(ccf_res$lag),
+    r   = as.numeric(ccf_res$acf)
   ) %>%
-  select(-r_bounded)
+    arrange(lag) %>%
+    mutate(
+      z_r     = atanh(r),
+      se_z    = 1 / sqrt(n - 3),
+      ci_low  = tanh(z_r - 1.96 * se_z),
+      ci_high = tanh(z_r + 1.96 * se_z),
+      df_used = if (use_tiered_df) ifelse(abs(lag) >= 3, n - 4, n - 2) else (n - 2),
+      t_stat  = r * sqrt(df_used / pmax(1 - r^2, .Machine$double.eps)),
+      p_value = 2 * pt(-abs(t_stat), df = df_used),
+      r_95ci  = sprintf("%.2f (%.2f to %.2f)", r, ci_low, ci_high),
+      p_fmt   = sprintf("%.3f", p_value)
+    )
+}
 
-print(ccf_table)
-
-write.csv(ccf_table, "ccf_results.csv", row.names = FALSE)
-
-message("Done. File written: ccf_results.csv")
+# ------------------------------------------------------------------------------
+# 4. Example Execution Workflow (Uncomment after loading your own data)
+# ------------------------------------------------------------------------------
+# x_or_df <- calc_or_chi2(series_x, ref_point = "T1", round_digits = 1)
+# y_or_df <- calc_or_chi2(series_y, ref_point = "T1", round_digits = 1)
+# print(x_or_df %>% select(time_point, pos, total, pos_rate_pct, or_95ci, p_fmt))
+# print(y_or_df %>% select(time_point, pos, total, pos_rate_pct, or_95ci, p_fmt))
+#
+# ccf_df <- calc_ccf_general(x_or_df$or, y_or_df$or, max_lag = 5, use_tiered_df = TRUE)
+# print(ccf_df %>% select(lag, r_95ci, p_fmt))
